@@ -11,6 +11,7 @@ ext_modules = [
         "int_iscore.utils.sc_backend",
         ["src/int_iscore/utils/sc_backend.cpp"],
         cxx_std=17,
+        optional=True,
     ),
 ]
 

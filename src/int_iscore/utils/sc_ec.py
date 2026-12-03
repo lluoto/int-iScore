@@ -48,27 +48,15 @@ def calculate_sc(
     Returns:
         Dictionary with SC scores per chain pair and statistics
     """
-    combined_score = calculate_sc_combined_from_pdb(
-        pdb_file,
-        query_chains,
-        partner_chains,
-        probe_radius=probe_radius,
-        dot_density=dot_density,
-        weight=weight,
-        interface_distance=interface_distance,
-    )
-    sc_scores = {("combined_query", "combined_partner"): combined_score}
-
+    options = dict(probe_radius=probe_radius, dot_density=dot_density,
+                   weight=weight, interface_distance=interface_distance)
     if len(query_chains) == 1 and len(partner_chains) == 1:
-        sc_scores = calc_sc_batch(
-            pdb_file,
-            query_chains,
-            partner_chains,
-            probe_radius=probe_radius,
-            dot_density=dot_density,
-            weight=weight,
-            interface_distance=interface_distance,
+        sc_scores = calc_sc_batch(pdb_file, query_chains, partner_chains, **options)
+    else:
+        combined_score = calculate_sc_combined_from_pdb(
+            pdb_file, query_chains, partner_chains, **options
         )
+        sc_scores = {("combined_query", "combined_partner"): combined_score}
     
     results = {
         'sc_scores': sc_scores,

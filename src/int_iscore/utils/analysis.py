@@ -38,6 +38,24 @@ DEFAULT_FEATURE_COLUMNS = [
 ]
 
 
+def add_orientation_scores(df, invert_direction=False):
+    """Add orientation_score, bundle_score and tm_median_score to a DataFrame."""
+    from ..core.orientation import compute_orientation_from_row, OUTPUT_COLUMNS
+
+    if df.empty:
+        for column in OUTPUT_COLUMNS:
+            df[column] = []
+        return df
+
+    scores = [
+        compute_orientation_from_row(row, invert_direction=invert_direction)
+        for row in df.to_dict(orient='records')
+    ]
+    for column in OUTPUT_COLUMNS:
+        df[column] = [score[column] for score in scores]
+    return df
+
+
 def calculate_correlation_weights(df, feature_columns, target_column='dockq'):
     """
     Calculate Pearson correlation weights between features and target.
@@ -112,6 +130,7 @@ def generate_weights_from_csv(csv_path, output_path=None):
         Tuple of (weight_dict, corr_dict)
     """
     df = load_csv_data(csv_path)
+    df = add_orientation_scores(df)
     
     df['frustrate'] = -df['frustrate']
     df['dope'] = -df['dope']
@@ -181,6 +200,7 @@ def create_int_score_pipeline(csv_path, output_csv=None, include_iptm=True):
         DataFrame with int_iScore added
     """
     df = load_csv_data(csv_path)
+    df = add_orientation_scores(df)
     
     df['frustrate'] = -df['frustrate']
     df['dope'] = -df['dope']
@@ -192,6 +212,8 @@ def create_int_score_pipeline(csv_path, output_csv=None, include_iptm=True):
             df[f'scaled_{f}'] = scaler.fit_transform(df[f].values.reshape(-1, 1)).flatten()
     
     feature_columns = ['cpscore','scaled_soap','sc','ec','dope','scaled_frustrate','scaled_bsa']
+    if 'orientation_score' in df.columns and df['orientation_score'].abs().sum() > 0:
+        feature_columns.append('orientation_score')
     if include_iptm and 'iptm' in df.columns:
         feature_columns.append('iptm')
     

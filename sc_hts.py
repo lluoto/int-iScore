@@ -50,10 +50,26 @@ from typing import Any, Dict, List, Optional, Tuple
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from int_iscore.utils.sc_calculator import calculate_sc_from_pdb
+from int_iscore.utils.sc_calculator import (
+    calculate_sc_combined_from_pdb,
+    calculate_sc_from_pdb,
+)
 
 # CSV 输出表头（兼容原 C++ 格式）
 HEADER = ["PDB_ID", "Chains", "Mode", "TotalDots", "BuriedDots", "TrimmedDots", "Median_D", "Sc_Score"]
+
+
+def split_chains(spec: str) -> List[str]:
+    """Split a chain spec such as ``B,C`` or ``B+C`` into a chain list."""
+    return [c.strip() for c in spec.replace("+", ",").replace(" ", ",").split(",") if c.strip()]
+
+
+def sc_for_chains(pdb_path: str, chain1: str, chain2: str) -> float:
+    """Score one side vs another, treating multi-chain groups as one molecule."""
+    groups1, groups2 = split_chains(chain1), split_chains(chain2)
+    if len(groups1) > 1 or len(groups2) > 1:
+        return calculate_sc_combined_from_pdb(pdb_path, groups1, groups2)
+    return calculate_sc_from_pdb(pdb_path, groups1[0], groups2[0])
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -88,7 +104,7 @@ def parse_tasks(csv_path: str) -> List[Task]:
     跳过表头行和空行，# 开头的注释行。
     """
     tasks: List[Task] = []
-    with open(csv_path, newline="", encoding="utf-8") as handle:
+    with open(csv_path, newline="", encoding="utf-8-sig") as handle:
         reader = csv.reader(handle)
         for row in reader:
             # 跳过空行、注释行
@@ -132,8 +148,8 @@ def compute_task(task: Task) -> Tuple[int, List[Any], str]:
         - error_message: 空字符串表示成功，否则为错误描述
     """
     try:
-        # ── 核心调用：int_iscore C++ 扩展 ──
-        sc_score = calculate_sc_from_pdb(task.pdb_path, task.chain1, task.chain2)
+        # ── 核心调用：int_iscore SC 引擎 ──
+        sc_score = sc_for_chains(task.pdb_path, task.chain1, task.chain2)
         row = [
             task.pdb_id,
             f"{task.chain1}_{task.chain2}",
@@ -272,7 +288,7 @@ def run_batch(input_csv: str, output_csv: str, workers: int = 0) -> int:
 def run_single(pdb_path: str, chain1: str, chain2: str) -> int:
     """单 PDB 模式 — 兼容原 C++ popen 调用。输出纯数字到 stdout。"""
     try:
-        sc = calculate_sc_from_pdb(pdb_path, chain1, chain2)
+        sc = sc_for_chains(pdb_path, chain1, chain2)
         print(sc)
         return 0
     except Exception as exc:
@@ -290,15 +306,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     # 单 PDB 模式（位置参数）
     parser.add_argument("pdb_path", nargs="?", help="PDB file path (single-job mode)")
-    parser.add_argument("chain1", nargs="?", help="Chain 1 ID (single-job mode)")
-    parser.add_argument("chain2", nargs="?", help="Chain 2 ID (single-job mode)")
+    parser.add_argument("chain1", nargs="?", help="Chain 1 ID or group, e.g. A or B,C (single-job mode)")
+    parser.add_argument("chain2", nargs="?", help="Chain 2 ID or group, e.g. B or C,D (single-job mode)")
     # 批次模式（命名参数）
     parser.add_argument("--batch", help="Input CSV: pdb_path,chain1,chain2,mode[,pdb_id]")
     parser.add_argument("--output", default="results.csv", help="Output CSV path (default: results.csv)")
     parser.add_argument("--workers", type=int, default=0,
                         help=f"Worker count (default: cpu_count-2 = {default_workers()})")
+    parser.add_argument("--cpp-mds", action="store_true",
+                        help="Use the C++ Connolly mds port (identical results, "
+                             "~250x faster mds; requires a working sc_backend build)")
 
     args = parser.parse_args(argv)
+
+    if args.cpp_mds:
+        os.environ["INT_ISCORE_USE_CPP_MDS"] = "1"
 
     if args.batch:
         return run_batch(args.batch, args.output, args.workers)

@@ -97,16 +97,27 @@ def parse_chain_specification(chains_arg):
     """
     if isinstance(chains_arg, str):
         chains_arg = chains_arg.split()
-    
+
+    def _expand(chains):
+        expanded = []
+        for chain in chains:
+            if chain == ":":
+                continue
+            for item in chain.replace("+", ",").split(","):
+                item = item.strip()
+                if item:
+                    expanded.append(item)
+        return expanded
+
     if ":" in chains_arg:
         sep_idx = chains_arg.index(":")
-        queries = [c for c in chains_arg[:sep_idx] if c != ":"]
-        partners = [c for c in chains_arg[sep_idx+1:] if c != ":"]
+        queries = _expand(chains_arg[:sep_idx])
+        partners = _expand(chains_arg[sep_idx+1:])
         return queries, partners
     else:
         if len(chains_arg) >= 2:
-            return [chains_arg[0]], chains_arg[1:]
-        return chains_arg, []
+            return _expand([chains_arg[0]]), _expand(chains_arg[1:])
+        return _expand(chains_arg), []
 
 
 def parse_af3_args():

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -333,3 +334,70 @@ def calculate_ec_external(
         subprocess.run([apbs_bin, str(in_file)], check=True, capture_output=True, text=True, cwd=tmpdir_path)
 
         return _map_atoms_python(str(pqr_file), interface_residues, str(dx_file))
+
+
+def calculate_ec_msms(pdb_file, interface_residues):
+    """Sample APBS potentials on MSMS vertices using the legacy residue mapping."""
+    from scipy.spatial import cKDTree
+
+    if not interface_residues:
+        return None
+    with tempfile.TemporaryDirectory(prefix="intiscore_ec_", ignore_cleanup_errors=True) as directory:
+        workdir = Path(directory)
+        shutil.copyfile(pdb_file, workdir / "model.pdb")
+        command_prefix = []
+        if os.name == "nt":
+            from ..core.metrics import _to_wsl_path
+
+            distro = os.environ.get("INT_ISCORE_WSL_DISTRO", "Ubuntu")
+            script = workdir / "run.sh"
+            script.write_text(
+                'set -e\ncd -- "$(dirname -- "$0")"\n'
+                'prefix=$1\nshift\n'
+                '[ "$prefix" != auto ] || prefix="$HOME/.local/share/int-iscore-ec"\n'
+                'export PATH="$prefix/bin:$PATH"\n'
+                'export OMP_NUM_THREADS=1 OPENMM_CPU_THREADS=1 OPENBLAS_NUM_THREADS=1\n'
+                'exec "$@"\n', encoding="utf-8", newline="\n")
+            command_prefix = ["wsl.exe", "-d", distro, "--", "bash", _to_wsl_path(script),
+                              os.environ.get("INT_ISCORE_EC_PREFIX") or "auto"]
+
+        def run(*args):
+            result = subprocess.run(command_prefix + list(args), cwd=None if command_prefix else workdir, capture_output=True,
+                                    text=True, errors="replace", timeout=600)
+            if result.returncode:
+                raise RuntimeError(f"{args[0]} exited {result.returncode}: "
+                                   f"{(result.stdout + result.stderr)[-2500:]}")
+
+        run("pdbfixer", "model.pdb", "--output", "refined.pdb")
+        run("pdb2pqr", "--noopt", "--ff", "AMBER", "--keep-chain", "--apbs-input", "model.in",
+            "refined.pdb", "model.pqr")
+        run("apbs", "model.in")
+        grids = list(workdir.glob("*.dx"))
+        if len(grids) != 1:
+            raise RuntimeError(f"Expected one APBS grid, found {len(grids)}")
+
+        atoms = []
+        with (workdir / "model.pqr").open() as pqr, (workdir / "model.xyzr").open("w") as xyzr:
+            for line in pqr:
+                if not line.startswith(("ATOM  ", "HETATM")):
+                    continue
+                fields = line.split()
+                x, y, z, _, radius = map(float, fields[-5:])
+                xyzr.write(f"{x} {y} {z} {radius}\n")
+                if len(fields) == 11 and "H" not in fields[2]:
+                    atoms.append((f"{fields[5]}_{fields[4]}", (x, y, z), radius))
+        run("msms", "-if", "model.xyzr", "-of", "surface", "-probe_radius", "1.4", "-density", "2.0")
+        vertices = np.loadtxt(workdir / "surface.vert", skiprows=3, usecols=(0, 1, 2), ndmin=2)
+        potentials = _interpolate_dx_values(vertices, _parse_dx_grid(str(grids[0])))
+        tree = cKDTree(vertices)
+        by_residue = {residue: [] for residue in interface_residues}
+        for residue, center, radius in atoms:
+            if residue not in by_residue:
+                continue
+            hits = tree.query_ball_point(center, radius + 1.5)
+            distance = np.linalg.norm(vertices[hits] - center, axis=1)
+            values = potentials[np.asarray(hits, dtype=int)[distance > radius + 1.3]]
+            by_residue[residue].extend(values[np.isfinite(values)])
+        if not any(len(values) >= 2 for values in by_residue.values()):
+            raise RuntimeError("No interface residue has enough MSMS potential samples")
+        return _calculate_ec_score(by_residue)

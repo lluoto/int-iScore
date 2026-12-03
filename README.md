@@ -36,7 +36,56 @@ tar -jxvf frustratometer.tar.bz2
 
 # Shape Complementarity is calculated using a standalone Python implementation
 # and does not require any additional external dependencies
+
+# CPscore uses a pure-numpy SVM-light evaluator (validated against svm_classify,
+# max per-model diff 7e-6), so no Linux-only binary or POSIX shell is needed.
+# Frustratometer additionally needs Perl and the AWSEM LAMMPS binary.
 ```
+
+### Windows (validated)
+
+Use `env-win.yml` (Python 3.11, pybind11 2.13.x). This workspace already has that
+environment at `C:\code\.conda`, and the base Anaconda install is intentionally
+left without the package:
+
+```powershell
+conda env create -f env-win.yml
+conda activate int_iScore_win
+pip install -e . --no-build-isolation
+$env:INT_ISCORE_USE_CPP_MDS = "1"   # optional exact C++ SC path
+# optional MODELLER (needs an academic license key)
+# conda install -p C:\code\.conda -c salilab modeller=10.8
+```
+
+`.conda` is an independent prefix environment (not base Anaconda); install into
+it with `-p C:\code\.conda` or its own `python -m pip`, and nothing is written to
+base.
+
+`modeller` 10.8 is installed from the salilab channel. Put your academic license
+key in
+
+```
+C:\code\.conda\Library\modeller\modlib\modeller\config.py
+```
+
+`install_dir` is already set correctly; replace `license = r'XXXX'` with your key
+(keep the `r'...'` quoting) and restart Python. You can instead pre-set the
+`KEY_MODELLER` environment variable, but `config.py` takes precedence - remove
+the `license` line to use the env var. Until a valid key is present,
+`MODELLER_AVAILABLE` is `False` and SOAP/DOPE fall back to 0, while the rest of
+the package still imports and runs. Perl from conda-forge is at
+`C:\code\.conda\bin\perl.exe` (5.44).
+
+Frustratometer is Linux-only: the bundled `lmp_serial*` are ELF binaries and the
+pipeline uses POSIX shell. On Windows `compute_frustration_score` runs it through
+WSL (validation: 7n10 A/B, 137 residues, 5.6 s). The first call creates
+`~/.int_iscore_frust_venv` inside the WSL distro and installs Biopython; no Perl
+or LAMMPS install is needed in `.conda`. Override with `INT_ISCORE_WSL_DISTRO`
+(default `Ubuntu`) or disable with `INT_ISCORE_FRUSTRATOMETER_WSL=0`.
+
+Validated versions in `C:\code\.conda`: Python 3.11.11, numpy 1.26.4, scipy 1.17.1,
+biopython 1.85, freesasa 2.2.1, pandas 3.0.6, scikit-learn 1.9.1, matplotlib 3.11.2,
+DockQ 2.1.3, pybind11 2.13.6 (`pip check` clean).
 
 ## SC Optimization (2026-05-09)
 
@@ -60,6 +109,33 @@ The Shape Complementarity (SC) calculator has been significantly improved:
 Both results are within the expected variation of the SCASA reference implementation
 (delta <0.02 from CCP4).
 
+### C++ Connolly mds Port (validated)
+
+`sc_backend.cpp` now contains a line-by-line C++ port of `connolly.mds` (convex +
+toroidal + concave patches). It is **not** an approximation: on the same interface
+atoms it reproduces the Python dot set exactly (coordinates, normals, buried flags).
+
+| PDB | Chains | Dots (py = C++) | SC (py = C++) | mds (py -> C++) | Speedup |
+|-----|--------|-----------------|--------------|-----------------|---------|
+| 6A6I | A-B | 88,927 | 0.5505 | 10.6 s -> 0.04 s | ~250x |
+| 6h4b | A-B | 147,308 | 0.5815 | 25.1 s -> 0.11 s | ~230x |
+| 6ii6 | A-B | 176,837 | 0.5846 | 26.1 s -> 0.10 s | ~250x |
+| 7B1L | A-B | 183,497 | 0.6498 | 30.8 s -> 0.11 s | ~280x |
+
+Extended validation: 11 interfaces (1,386,977 dots total) with 100% dot/flag parity
+and identical SC values, mds speedups 210x-335x. Trim and scoring are ported as well
+(exact KD-tree nearest neighbour + C++ median), giving identical buried/trimmed
+counts and SC on all 11 cases (score stage 2x-4x faster, 0.02-0.06 s).
+
+Enable it with `INT_ISCORE_USE_CPP_MDS=1` (or `sc_hts.py --cpp-mds`); the extension
+is loaded lazily so the pure-Python path is unaffected. The `int-iscore` CLI accepts
+`--cpp-mds` for `af3-ref`, `md` and `af3-nonref`, and chain groups use `-c A B : C D`
+(comma groups such as `-c A : B,C` are also expanded). End-to-end `calculate_sc`
+drops from ~11 s to ~0.15 s per interface (mds + trim/score both in C++). Build
+requires `pybind11<3`: pybind11
+3.1.0 produces a module that crashes on import under Anaconda Python 3.11.7
+(`MSC v.1916`), while 2.13.x works on both 3.11.7 and 3.11.11.
+
 ### SCASA License
 
 The Connolly molecular surface generation (`connolly.py`) is derived from the
@@ -79,15 +155,24 @@ Pure Python batch scheduler. No C++ compilation, no intermediate files, no cross
 # Single PDB (outputs SC score to stdout)
 python3 sc_hts.py complex.pdb A B
 
+# Multi-chain partner: A scored against B+C as one molecule
+python3 sc_hts.py complex.pdb A "B,C"
+
 # Batch mode from CSV (pdb_path,chain1,chain2,mode[,pdb_id])
 python3 sc_hts.py --batch jobs.csv --output results.csv --workers 4
 ```
+
+Chain specs accept comma or `+` separated groups (e.g. `B,C` or `B+C`); groups are
+merged into a single molecule for SC, matching the CCP4 convention for multi-chain
+partners.
 
 **Key features:**
 - multiprocessing with spawn context (fork-safe for C++ extensions)
 - maxtasksperchild=50 — periodic worker restart to prevent memory leaks
 - Per-task fault isolation — single PDB crash can't bring down the batch
 - Zero intermediate files — all dispatching in-memory
+- Optional `--cpp-mds` for the validated C++ surface port (11-job batch: 3.7 s -> 2.6 s,
+  4.19 jobs/s on 4 workers)
 
 #### C++ Frontend (Legacy)
 
@@ -128,6 +213,41 @@ Estimated throughput for 1000 complexes (A-B pair):
 Scores stable within CCP4 tolerance (< 0.02).
 
 Dependencies: Python 3.10+, int_iscore package, numpy. C++ frontend also requires g++ 9+, OpenMP, nanoflann.hpp (bundled).
+
+### Orientation score
+
+`Orientation score = 1/2 * Bundle score + 1/2 * TM median score`
+
+- `Bundle score = Ta . Tb = cos(theta)` uses the directed topology z axes.
+  `--invert-direction` enables the legacy negated convention.
+- `TM median score = median[ TMi(chain A, r) * TMi(chain B, r) ]`, pairing TMi
+  values by shared numeric residue ID.
+
+Both terms are computed from precomputed columns, so batch scoring needs no structures:
+
+```bash
+int-iscore orientation -i jobs.csv -o scored.csv
+# or
+python -m int_iscore.core.orientation -i jobs.csv -o scored.csv
+```
+
+Accepted CSV layouts:
+
+| Field | Accepted columns |
+|-------|------------------|
+| Ta | `Ta`, `TA`, `bundle_a`, or `Ta_x`/`Ta_y`/`Ta_z` |
+| Tb | `Tb`, `TB`, `bundle_b`, or `Tb_x`/`Tb_y`/`Tb_z` |
+| TMi A | `tm_a`, `TMi_A`, `tmi_a` |
+| TMi B | `tm_b`, `TMi_B`, `tmi_b` |
+
+Vectors accept `"x,y,z"`, `[x, y, z]` or `{"x":..,"y":..,"z":..}`. TMi accepts
+`"1:0.9;2:0.8"`, `{"1": 0.9, "2": 0.8}` or `[0.9, 0.8]` (1-based indices).
+The module writes `orientation_score`, `bundle_score` and `tm_median_score`,
+and `create_int_score_pipeline` folds `orientation_score` into `int_iscore`
+when the column is present.
+
+Python API: `from int_iscore import bundle_score, tm_median_score, orientation_score, compute_orientation`.
+
 
 ### Dependencies
 

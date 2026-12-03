@@ -108,11 +108,44 @@ Modes:
     parser_af3_nonref.add_argument("--pdb2pqr-path", help="Path to pdb2pqr executable for EC calculation")
     parser_af3_nonref.add_argument("--apbs-path", help="Path to APBS executable for EC calculation")
     
+    parser_orientation = subparsers.add_parser(
+        "orientation",
+        help="Orientation score from precomputed bundle vectors and TMi values"
+    )
+    parser_orientation.add_argument("-i", "--input", required=True,
+                                    help="Input CSV with Ta/Tb vectors and per-residue TMi columns")
+    parser_orientation.add_argument("-o", "--output", required=True,
+                                    help="Output CSV path")
+    direction = parser_orientation.add_mutually_exclusive_group()
+    direction.add_argument("--keep-direction", action="store_true", help="Use raw Ta.Tb (default)")
+    direction.add_argument("--invert-direction", action="store_true", help="Negate Ta.Tb for legacy data")
+    parser_orientation.add_argument("--bundle-weight", type=float, default=0.5)
+    parser_orientation.add_argument("--tm-weight", type=float, default=0.5)
+
+    for mode_parser in (parser_af3_ref, parser_md, parser_af3_nonref):
+        mode_parser.add_argument(
+            "--cpp-mds", action="store_true",
+            help="Use the validated C++ Connolly mds + score port (requires sc_backend)")
+
     args = parser.parse_args()
+
+    if getattr(args, "cpp_mds", False):
+        os.environ["INT_ISCORE_USE_CPP_MDS"] = "1"
     
     if args.mode is None:
         parser.print_help()
         sys.exit(1)
+    
+    if args.mode == "orientation":
+        from int_iscore.core.orientation import process_csv
+        process_csv(
+            args.input,
+            args.output,
+            invert_direction=args.invert_direction,
+            bundle_weight=args.bundle_weight,
+            tm_weight=args.tm_weight,
+        )
+        return
     
     # Save original working directory
     original_cwd = os.getcwd()

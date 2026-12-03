@@ -14,18 +14,53 @@ from __future__ import annotations
 
 import os
 from fnmatch import fnmatchcase
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy.spatial import cKDTree
 
-# ----- try compiled backend -----
-try:
-    from .sc_backend import calculate_sc_backend as _calculate_sc_backend
-except Exception:
-    _calculate_sc_backend = None
-
+# ----- optional compiled backend -----
+# Import lazily: the extension is a non-default path and a failed/faulty load
+# must never break the pure-Python Connolly path.
 USE_SC_BACKEND = os.getenv("INT_ISCORE_USE_SC_BACKEND", "0") == "1"
+_calculate_sc_backend = None
+if USE_SC_BACKEND:
+    try:
+        from .sc_backend import calculate_sc_backend as _calculate_sc_backend
+    except Exception:
+        _calculate_sc_backend = None
+# Faithful C++ port of connolly.mds (same algorithm, validated against Python).
+# Loaded lazily: a broken extension build crashes the interpreter on import,
+# so the pure-Python path must never touch it.
+USE_CPP_MDS = os.getenv("INT_ISCORE_USE_CPP_MDS", "0") == "1"
+_cpp_connolly_mds = None
+_cpp_import_failed = False
+_cpp_score_surface = None
+_cpp_score_failed = False
+
+
+def _load_cpp_mds():
+    global _cpp_connolly_mds, _cpp_import_failed
+    if _cpp_connolly_mds is not None or _cpp_import_failed:
+        return _cpp_connolly_mds
+    try:
+        from .sc_backend import connolly_mds as impl
+        _cpp_connolly_mds = impl
+    except Exception:
+        _cpp_import_failed = True
+    return _cpp_connolly_mds
+
+
+def _load_cpp_score():
+    global _cpp_score_surface, _cpp_score_failed
+    if _cpp_score_surface is not None or _cpp_score_failed:
+        return _cpp_score_surface
+    try:
+        from .sc_backend import score_surface as impl
+        _cpp_score_surface = impl
+    except Exception:
+        _cpp_score_failed = True
+    return _cpp_score_surface
 # ----- SCASA Connolly surface generator (CCP4 mds translation, GPL-3.0) -----
 try:
     from .connolly import mds as _connolly_mds, BURIED_FLAG as _BURIED_FLAG
@@ -191,21 +226,36 @@ def calculate_interface_atoms(
     r1 = np.array([a["radius"] for a in atoms1], dtype=float)
     r2 = np.array([a["radius"] for a in atoms2], dtype=float)
 
-    # chunked minimum distance
+    # Exact equivalent of the chunked distance matrix, but candidate pairs are
+    # prefiltered with a KD-tree: d < r_i + r_j + cutoff implies
+    # d < r_i + max(r_j) + cutoff.
+    r_max1 = float(r1.max())
+    r_max2 = float(r2.max())
     keep1 = np.zeros(len(atoms1), dtype=bool)
     keep2 = np.zeros(len(atoms2), dtype=bool)
-    chunk = 500
+
+    chunk = 2000
+    tree2 = cKDTree(c2)
     for start in range(0, len(c1), chunk):
         end = min(start + chunk, len(c1))
-        d = np.linalg.norm(c1[start:end, None, :] - c2[None, :, :], axis=2)
-        clearance = d - r1[start:end, None] - r2[None, :]
-        keep1[start:end] = np.min(clearance, axis=1) < interface_distance
+        candidates = tree2.query_ball_point(c1[start:end], r1[start:end] + r_max2 + interface_distance)
+        for offset, neighbours in enumerate(candidates):
+            i = start + offset
+            for j in neighbours:
+                if np.linalg.norm(c1[i] - c2[j]) - r1[i] - r2[j] < interface_distance:
+                    keep1[i] = True
+                    break
 
+    tree1 = cKDTree(c1)
     for start in range(0, len(c2), chunk):
         end = min(start + chunk, len(c2))
-        d = np.linalg.norm(c2[start:end, None, :] - c1[None, :, :], axis=2)
-        clearance = d - r2[start:end, None] - r1[None, :]
-        keep2[start:end] = np.min(clearance, axis=1) < interface_distance
+        candidates = tree1.query_ball_point(c2[start:end], r2[start:end] + r_max1 + interface_distance)
+        for offset, neighbours in enumerate(candidates):
+            i = start + offset
+            for j in neighbours:
+                if np.linalg.norm(c2[i] - c1[j]) - r2[i] - r1[j] < interface_distance:
+                    keep2[i] = True
+                    break
 
     return [a for a, k in zip(atoms1, keep1) if k], [a for a, k in zip(atoms2, keep2) if k]
 
@@ -305,6 +355,27 @@ def _score(
 
 # ----- main SC calculation -----
 
+def _generate_surface(
+    probe_radius: float, coords: np.ndarray, radii: np.ndarray,
+    mol_ids: np.ndarray, density: float, use_cpp_mds: Optional[bool] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Generate the Connolly surface with the Python or C++ mds implementation."""
+    if use_cpp_mds is None:
+        use_cpp_mds = os.getenv("INT_ISCORE_USE_CPP_MDS", "0") == "1"
+    if use_cpp_mds:
+        impl = _load_cpp_mds()
+        if impl is None:
+            raise RuntimeError(
+                "C++ Connolly mds is not available; rebuild sc_backend or use "
+                "a Python interpreter where it imports cleanly")
+        dots, normals, flags, dot_mol = impl(
+            coords, radii, mol_ids, float(probe_radius), float(density))
+        return dots, normals, np.asarray(flags), np.asarray(dot_mol)
+    if _connolly_mds is None:
+        raise RuntimeError("no Connolly mds implementation available")
+    return _connolly_mds(float(probe_radius), coords, radii, mol_ids, density=float(density))
+
+
 def calculate_sc(
     atoms1: List[Dict],
     atoms2: List[Dict],
@@ -313,6 +384,8 @@ def calculate_sc(
     weight: float = WEIGHT,
     interface_distance: float = INTERFACE_DISTANCE,
     trim: float = TRIM,
+    use_cpp_mds: Optional[bool] = None,
+    use_cpp_score: Optional[bool] = None,
 ) -> float:
     # try compiled backend first
     if USE_SC_BACKEND and _calculate_sc_backend is not None:
@@ -340,14 +413,27 @@ def calculate_sc(
     if not iface1 or not iface2:
         return 0.0
 
-    if _connolly_mds is not None:
+    _use_cpp = (use_cpp_mds if use_cpp_mds is not None
+                else os.getenv("INT_ISCORE_USE_CPP_MDS", "0") == "1")
+    if _connolly_mds is not None or _use_cpp:
         all_atoms = iface1 + iface2
         coords = np.array([a["xyz"] for a in all_atoms], dtype=float)
         radii_arr = np.array([a["radius"] for a in all_atoms], dtype=float)
         mol_ids = np.array([1] * len(iface1) + [2] * len(iface2), dtype=np.int32)
 
-        dots, normals, flags, dot_mol = _connolly_mds(
-            float(probe_radius), coords, radii_arr, mol_ids, density=float(dot_density))
+        dots, normals, flags, dot_mol = _generate_surface(
+            probe_radius, coords, radii_arr, mol_ids, float(dot_density), use_cpp_mds)
+
+        _use_cpp_score = use_cpp_score
+        if _use_cpp_score is None:
+            env_score = os.getenv("INT_ISCORE_USE_CPP_SCORE")
+            _use_cpp_score = (env_score == "1") if env_score is not None else _use_cpp
+        if _use_cpp_score and len(dots) > 0:
+            score_impl = _load_cpp_score()
+            if score_impl is not None:
+                sc_val, _stats = score_impl(
+                    dots, normals, flags, dot_mol, float(weight), float(trim))
+                return float(sc_val)
 
         if len(dots) > 0:
             buried_mask = flags == _BURIED_FLAG

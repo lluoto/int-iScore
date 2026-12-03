@@ -59,7 +59,7 @@ def calculate_average_plddt(json_file):
     return sum(plddt_scores) / len(plddt_scores)
 
 
-def process_nonref_file(file_path, chain_info, args, rank=0):
+def process_nonref_file(file_path, chain_info, args, rank=0, *, strict=False):
     """Process a single non-reference AlphaFold3 model."""
     from Bio import PDB
     
@@ -75,13 +75,15 @@ def process_nonref_file(file_path, chain_info, args, rank=0):
     
     try:
         if file_path.endswith(".cif"):
-            soap, model_chain, ref_chains, new_name, dope = convert_and_soap(file_path, reference=None)
+            soap, model_chain, ref_chains, new_name, dope = convert_and_soap(file_path, reference=None, strict=strict)
             pdb_path = new_name
         else:
             pdb_path = file_path
-            soap, model_chain, ref_chains, new_name, dope = convert_and_soap(file_path, reference=None)
+            soap, model_chain, ref_chains, new_name, dope = convert_and_soap(file_path, reference=None, strict=strict)
             new_name = file_path
     except Exception as e:
+        if strict:
+            raise
         print(f"Error in convert_and_soap: {e}")
         soap, model_chain, ref_chains, new_name, dope = 0, [], [], "", 0
         pdb_path = file_path
@@ -99,6 +101,8 @@ def process_nonref_file(file_path, chain_info, args, rank=0):
             interface_residues = []
             cp_score = 0
     except Exception as e:
+        if strict:
+            raise
         print(f"Error in dp2_and_cpscore: {e}")
         cp_score = 0
         interface_residues = []
@@ -108,18 +112,26 @@ def process_nonref_file(file_path, chain_info, args, rank=0):
     
     try:
         structure = pdbfile_parser.get_structure(rank, pdb_path)
+        if strict:
+            missing = set(query_chains + partner_chains) - {chain.id for chain in structure.get_chains()}
+            if missing:
+                raise ValueError(f"Missing chains: {sorted(missing)}")
     except Exception as e:
+        if strict:
+            raise
         print(f"Error parsing PDB: {e}")
         structure = None
     
     try:
         if structure is not None:
-            number_contact, bsa = count_clashes(structure, (query_chains.copy(), partner_chains.copy()))
+            _, bsa = count_clashes(structure, (query_chains, partner_chains), include_clashes=False)
         else:
-            number_contact, bsa = 0, 0
+            bsa = 0
     except Exception as e:
+        if strict:
+            raise
         print(f"Error in count_clashes: {e}")
-        number_contact, bsa = 0, 0
+        bsa = 0
     
     try:
         if structure is not None:
@@ -127,6 +139,8 @@ def process_nonref_file(file_path, chain_info, args, rank=0):
         else:
             rama = {}
     except Exception as e:
+        if strict:
+            raise
         print(f"Error in procheck: {e}")
         rama = {}
     
@@ -134,6 +148,8 @@ def process_nonref_file(file_path, chain_info, args, rank=0):
         sc_results = calculate_sc(pdb_path, query_chains, partner_chains)
         sc_mean = sc_results.get('sc_mean', 0.0)
     except Exception as e:
+        if strict:
+            raise
         print(f"Error in calculate_sc: {e}")
         sc_mean = 0
 
@@ -148,6 +164,8 @@ def process_nonref_file(file_path, chain_info, args, rank=0):
         )
         ec = ec_external if ec_external is not None else 0
     except Exception as e:
+        if strict:
+            raise
         print(f"Error in calculate_ec: {e}")
         ec = 0
     

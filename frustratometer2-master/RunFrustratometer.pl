@@ -1,5 +1,6 @@
 use strict;
 use File::Basename;
+use Cwd qw(abs_path);
 #Example: perl /home/user/Desktop/FrustraStandAlone/RunFrustratometer.pl file.pdb configurational 3.1
 
 #######################################################################
@@ -23,11 +24,7 @@ chomp $jobsDir;
 my $seqdist=12;
 
 #Change this path to the folder in which this script is located
-use Cwd "abs_path";
-use File::Basename "dirname";
-my $scriptPath = abs_path($0);
-my $scriptDir2 = dirname($scriptPath);
-my $scriptsDir = "$scriptDir2/Scripts";
+my $scriptsDir=dirname(abs_path($0))."/Scripts";
 my ($pdbfile, $parentdir, $extension) = fileparse($jobID, qr/\.[^.]*$/);
 ########################################################################
 #------------End Input parameters---------------########################

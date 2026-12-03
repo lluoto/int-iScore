@@ -1,0 +1,37 @@
+# Windows environment for int-iScore (validated: Windows 10/11, Python 3.11,
+# MSVC 2022 17.14, pybind11 2.13.x). Build from the repository root:
+#
+#   conda env create -f env-win.yml
+#   conda activate int_iScore_win
+#   pip install -e . --no-build-isolation
+#
+# This repository uses the local prefix C:\code\.conda as its working env.
+# Enable the validated C++ SC path (exact same scores, ~100x faster):
+#   PowerShell:  $env:INT_ISCORE_USE_CPP_MDS = "1"
+#   cmd:         set INT_ISCORE_USE_CPP_MDS=1
+#
+# MODELLER is optional (not pip/conda installable without a license key):
+# SOAP/DOPE scores fall back to 0 when it is absent; SC/BSA/clashes/DockQ work.
+name: int_iScore_win
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - setuptools
+  - setuptools_scm>=6.2
+  - wheel
+  - pybind11>=2.11,<3
+  - numpy>=1.26,<3
+  - scipy>=1.11
+  - biopython>=1.83
+  - pandas>=2.0
+  - scikit-learn>=1.3
+  - matplotlib>=3.7
+  - seaborn>=0.13
+  - tqdm>=4.65
+  - pytest>=8
+  - perl>=5.40
+  - pip:
+      - freesasa>=2.1
+      - DockQ>=2.0

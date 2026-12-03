@@ -11,12 +11,22 @@ import itertools
 from pathlib import Path
 from Bio import PDB
 import freesasa
-from modeller import *
-from modeller import soap_pp
+MODELLER_ERROR = None
+try:
+    from modeller import *
+    from modeller import soap_pp
+    MODELLER_AVAILABLE = True
+except Exception as _modeller_exc:  # package missing, or license key invalid
+    MODELLER_AVAILABLE = False
+    MODELLER_ERROR = str(_modeller_exc)
+    soap_pp = None
 from DockQ.DockQ import load_PDB, run_on_all_native_interfaces
 
-# Import intercaat functions
-import intercaat_functions as icaat
+# Import intercaat functions (vendored inside the package)
+try:
+    from .. import intercaat_functions as icaat
+except ImportError:
+    import intercaat_functions as icaat
 
 # Atomic radii for clash detection 
 atom_radii = {
@@ -138,7 +148,7 @@ def procheck_analysis(structure):
     
     return residues_count
 
-def count_clashes(structure, chain_info, clash_cutoff=0.4):
+def count_clashes(structure, chain_info, clash_cutoff=0.4, *, include_clashes=True):
     """Calculate atomic clashes and buried surface area."""
     query_chains = chain_info[0]
     partner_chains = chain_info[1]
@@ -163,6 +173,8 @@ def count_clashes(structure, chain_info, clash_cutoff=0.4):
     sasa_complex = calculate_sasa(complex_atoms) if complex_atoms else 0
 
     bsa = (sasa_q + sasa_p - sasa_complex) / 2
+    if not include_clashes:
+        return None, bsa
     
     clash_cutoffs = {i + "_" + j: (clash_cutoff * (atom_radii[i] + atom_radii[j])) 
                      for i in atom_radii for j in atom_radii}
@@ -228,7 +240,8 @@ def contact_detect(file_name, chain_info):
     if isinstance(qc, str): qc = [qc]
     if isinstance(ic, str): ic = [ic]
     
-    pdb = icaat.parse(file_name, (qc + ic), './')
+    pdb_dir = os.path.dirname(os.path.abspath(file_name)) or '.'
+    pdb = icaat.parse(os.path.basename(file_name), (qc + ic), pdb_dir)
     coordinates = []
     for line in pdb:
         coordinates.append([line[8], line[9], line[10]])
@@ -239,7 +252,12 @@ def contact_detect(file_name, chain_info):
     match = []
     count1 = 0
     for buddies in contacts:
+        if pdb[count1][5] not in qc:
+            count1 += 1
+            continue
         for buddy_idx in buddies:
+            if pdb[buddy_idx][5] not in ic:
+                continue
             XYZ1 = [pdb[count1][2][0:2], float(pdb[count1][8]), float(pdb[count1][9]), float(pdb[count1][10])]
             XYZ2 = [pdb[buddy_idx][2][0:2], float(pdb[buddy_idx][8]), float(pdb[buddy_idx][9]), float(pdb[buddy_idx][10])]
             Ad, Vd = icaat.inter(XYZ1, XYZ2, 1.4)
@@ -251,10 +269,8 @@ def contact_detect(file_name, chain_info):
             Line = '{0} | {1} | {2:<4} |    {3}   {4}'.format(atom1, atom2, str(round(Ad, 2)), str(class1), str(class2))
             
             if icaat.compatible(class1, class2):
-                if Ad < Vd and any((atom1 + atom2) in sub for sub in match) == False and Ad < 5 \
-                and pdb[count1][5] in qc:
-                    if pdb[buddy_idx][5] in ic:
-                        match.append(Line)
+                if Ad < Vd and Ad < 5 and not any((atom1 + atom2) in sub for sub in match):
+                    match.append(Line)
         count1 += 1
 
     newMatch = icaat.filterMatch(match, pdb, qc, 4, 'no')
@@ -271,77 +287,144 @@ def contact_detect(file_name, chain_info):
         
     return pairs, interface_residues
 
+_SVM_MODEL_CACHE = {}
+_CP_MODELS_CACHE = {}
+
+
+def _parse_svm_model(path):
+    """Parse an SVM-light regression model (dense 210-feature CPscore models).
+
+    The bundled models use the RBF kernel and store full feature vectors, so the
+    model body can be parsed as one flat numeric block. Prediction is pure numpy,
+    which avoids the Linux-only svm_classify binary and POSIX shell usage.
+    """
+    with open(path, 'rb') as f:
+        header = [f.readline() for _ in range(11)]
+        body = f.read()
+
+    nums = []
+    for line in header:
+        part = line.split(b'#')[0].strip()
+        if part and part != b'empty':
+            try:
+                nums.append(float(part))
+            except ValueError:
+                pass
+    if len(nums) != 9:
+        raise RuntimeError(f'Unsupported SVM model header in {path}: {nums}')
+    _ktype, _d, gamma, _s, _r, _totwords, _totdoc, svnum, threshold = nums
+    nsv = int(svnum) - 1
+
+    body = body.replace(b'#', b'').replace(b':', b' ')
+    arr = None
+    try:
+        import io
+        import pandas as pd
+        df = pd.read_csv(io.BytesIO(body), sep=r'\s+', header=None,
+                         dtype=np.float64, engine='c')
+        arr = df.values
+    except Exception:
+        arr = None
+    if arr is None or arr.ndim != 2 or arr.shape[1] != 421:
+        flat = np.fromstring(body.decode('ascii'), sep=' ').astype(np.float64)
+        if flat.size != nsv * 421:
+            raise RuntimeError(f'Unsupported SVM model layout in {path}')
+        arr = flat.reshape(nsv, 421)
+    if arr.shape[0] != nsv:
+        raise RuntimeError(f'Unexpected support-vector count in {path}')
+
+    expected = np.arange(1, 211)
+    if not (np.array_equal(arr[0, 1::2], expected) and np.array_equal(arr[-1, 1::2], expected)):
+        raise RuntimeError(f'Sparse SVM models are not supported: {path}')
+
+    return {
+        'coef': arr[:, 0].astype(np.float64),
+        'Y': arr[:, 2::2].astype(np.float32),
+        'b': float(threshold),
+        'g': float(gamma),
+    }
+
+
+def _load_svm_model(path):
+    """Load an SVM model, using a fast .npz cache next to the model file."""
+    cached = _SVM_MODEL_CACHE.get(path)
+    if cached is not None:
+        return cached
+
+    model = None
+    cache_path = path + '.svm64v2.npz'
+    try:
+        if os.path.getmtime(cache_path) >= os.path.getmtime(path):
+            with np.load(cache_path) as z:
+                model = {'coef': z['coef'], 'Y': z['Y'], 'b': float(z['b']), 'g': float(z['g'])}
+    except (OSError, KeyError, ValueError):
+        model = None
+
+    if model is None:
+        model = _parse_svm_model(path)
+        try:
+            np.savez(cache_path, **model)
+        except OSError:
+            pass
+
+    model['sq'] = np.einsum('ij,ij->i', model['Y'], model['Y'], dtype=np.float64)
+    _SVM_MODEL_CACHE[path] = model
+    return model
+
+
+def _get_cp_models(models_dir):
+    """Load all CPscore SVM models from a directory (cached)."""
+    if models_dir in _CP_MODELS_CACHE:
+        return _CP_MODELS_CACHE[models_dir]
+    models = []
+    if os.path.isdir(models_dir):
+        for name in sorted(os.listdir(models_dir)):
+            if name.endswith('.model'):
+                models.append(_load_svm_model(os.path.join(models_dir, name)))
+    _CP_MODELS_CACHE[models_dir] = models
+    return models
+
+
+def _svm_predict(model, x):
+    """Evaluate an RBF SVM-light regression model: sum(alpha*y*K) - b."""
+    d2 = model['sq'] + float(x @ x) - 2.0 * (model['Y'] @ x)
+    np.maximum(d2, 0.0, out=d2)
+    return float(model['coef'] @ np.exp(-model['g'] * d2) - model['b'])
+
+
 def dp2_and_cpscore(file_name, chain_info):
-    """Calculate CPscore using SVMlight."""
+    """Calculate CPscore with the bundled RBF SVM models (pure numpy)."""
     all_pairs, interface_residues = contact_detect(file_name, chain_info)
-    
-    # Try to find contpref.mat in expected locations
+
     contpref_path = 'svmlight/contpref.mat'
     if not os.path.exists(contpref_path):
-        # Try relative to script
         base_dir = Path(__file__).parent.parent.parent.parent
         contpref_path = str(base_dir / 'svmlight' / 'contpref.mat')
-        
+
     aa, mat = _read_contpref(contpref_path)
-    
+
     pairs = {}
     unique_residue_pairs = [tuple(sorted(pair)) for pair in all_pairs]
     for pair in unique_residue_pairs:
         key = f'{pair[0]}:{pair[1]}'
         pairs[key] = pairs.get(key, 0) + 1
-        
-    svm_input = f'{file_name}.svm'
-    with open(svm_input, 'w') as svm_file:
-        svm_file.write('0.0 ')
-        sort_index = 1
-        for pair in unique_residue_pairs:
-            try:
-                probability = mat[aa.index(pair[0])][aa.index(pair[1])]
-            except ValueError:
-                probability = 1.0
-            count_pair = pairs[f'{pair[0]}:{pair[1]}']
-            cpcount = float(count_pair) * probability / len(all_pairs) if all_pairs else 0
-            svm_file.write(f'{sort_index}:{cpcount} ')
-            sort_index += 1
-        svm_file.write('\n')
-        
-    preds = []
+
+    features = np.zeros(210, dtype=np.float64)
+    for i, pair in enumerate(unique_residue_pairs[:210]):
+        try:
+            probability = mat[aa.index(pair[0])][aa.index(pair[1])]
+        except ValueError:
+            probability = 1.0
+        count_pair = pairs[f'{pair[0]}:{pair[1]}']
+        features[i] = float(count_pair) * probability / len(all_pairs) if all_pairs else 0.0
+
     models_dir = 'svmlight/SVMmodels.CPscore'
-    if not os.path.exists(models_dir):
+    if not os.path.isdir(models_dir):
         base_dir = Path(__file__).parent.parent.parent.parent
         models_dir = str(base_dir / 'svmlight' / 'SVMmodels.CPscore')
-        
-    svm_classify_bin = 'svmlight/svm_classify'
-    if not os.path.exists(svm_classify_bin):
-        base_dir = Path(__file__).parent.parent.parent.parent
-        svm_classify_bin = str(base_dir / 'svmlight' / 'svm_classify')
 
-    svm_outputs = []
-    cmds = []
-    if os.path.exists(models_dir):
-        for i, svm_model in enumerate(os.listdir(models_dir)):
-            svm_output = f'{svm_input}.{i}'
-            cp_model = os.path.join(models_dir, svm_model)
-            cmd = f'{svm_classify_bin} {svm_input} {cp_model} {svm_output} > /dev/null &'
-            cmds.append(cmd)
-            svm_outputs.append(svm_output)
-        
-        if cmds:
-            cmds.append('wait')
-            os.system("".join(cmds))
-            
-        for svm_output in svm_outputs:
-            if os.path.exists(svm_output):
-                with open(svm_output) as f:
-                    content = f.read().rstrip().split()
-                    if content:
-                        preds.append(float(content[0]))
-                os.remove(svm_output)
-    
-    if os.path.exists(svm_input):
-        os.remove(svm_input)
-        
-    CPscore = np.mean(preds) if preds else 0.0
+    preds = [_svm_predict(model, features) for model in _get_cp_models(models_dir)]
+    CPscore = float(np.mean(preds)) if preds else 0.0
     return CPscore, interface_residues, len(unique_residue_pairs)
 
 def calculate_dockq(model_name, reference, model_chains, reference_chains):
@@ -375,8 +458,14 @@ def calculate_dockq(model_name, reference, model_chains, reference_chains):
                 
     return max(dockq_values) if dockq_values else 0.0
 
-def convert_and_soap(model, reference):
+def convert_and_soap(model, reference, *, strict=False):
     """Convert structure and calculate SOAP/DOPE scores."""
+    if not MODELLER_AVAILABLE:
+        detail = f" ({MODELLER_ERROR})" if MODELLER_ERROR else ""
+        raise RuntimeError(
+            "MODELLER is required for SOAP/DOPE scoring; set the license key in "
+            r"%CONDA_PREFIX%\Library\modeller\modlib\modeller\config.py" + detail
+        )
     env = Environ()
     env.libs.topology.read(file='$(LIB)/top_heav.lib')
     env.libs.parameters.read(file='$(LIB)/par.lib')
@@ -408,7 +497,9 @@ def convert_and_soap(model, reference):
     atmsel = Selection(mdl.chains[0])
     try:
         score = atmsel.assess(sp)
-    except:
+    except Exception:
+        if strict:
+            raise
         score = 0.0
         
     model_chains = [c.name for c in mdl.chains]
@@ -421,12 +512,55 @@ def convert_and_soap(model, reference):
     return score, model_chains, ref_chains, new_path, dope
 
 
+def _to_wsl_path(path):
+    """Map a Windows path to its /mnt/<drive>/... path inside WSL."""
+    import os
+    from pathlib import Path
+    p = Path(path).resolve()
+    return '/mnt/' + p.drive.rstrip(':').lower() + str(p)[len(p.drive):].replace('\\', '/')
+
+
+def _run_frustratometer_wsl(tmpdir, run_pl, pdb_name, mode, k, timeout=600):
+    """Run the Linux-only frustratometer pipeline inside WSL (Windows host).
+
+    The bundled lmp_serial binaries are Linux ELF builds and the pipeline uses
+    POSIX shell chaining, so on Windows it must run inside WSL. A persistent
+    venv in the WSL home provides Biopython for the AWSEM helpers.
+    """
+    import shlex
+    import subprocess
+
+    distro = os.environ.get('INT_ISCORE_WSL_DISTRO', 'Ubuntu')
+    script = f'''set -e
+VENV="$HOME/.int_iscore_frust_venv"
+if [ ! -x "$VENV/bin/python" ]; then
+  python3 -m venv "$VENV"
+  curl -sS https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py
+  "$VENV/bin/python" /tmp/get-pip.py -q
+fi
+"$VENV/bin/python" -c "import Bio" 2>/dev/null || "$VENV/bin/python" -m pip install -q --disable-pip-version-check biopython
+export PATH="$VENV/bin:${{INT_ISCORE_EC_PREFIX:-$HOME/.local/share/int-iscore-ec}}/bin:$PATH"
+cd {shlex.quote(_to_wsl_path(tmpdir))}
+perl {shlex.quote(_to_wsl_path(run_pl))} {shlex.quote(pdb_name)} {shlex.quote(mode)} {shlex.quote(k)}
+'''
+    script_path = os.path.join(tmpdir, '_run_frust_wsl.sh')
+    with open(script_path, 'w', encoding='utf-8', newline='\n') as fh:
+        fh.write(script)
+    return subprocess.run(
+        ['wsl.exe', '-d', distro, '--', 'bash', _to_wsl_path(script_path)],
+        capture_output=True, text=True, encoding='utf-8', errors='replace',
+        timeout=timeout,
+    )
+
+
 def compute_frustration_score(
     pdb_path: str,
     partner_chains: list = None,
     mode: str = "configurational",
     electrostatics_k: int = 0,
     scripts_dir: str = None,
+    *,
+    strict: bool = False,
 ) -> float:
     """Compute configurational frustration score using frustratometer2.
 
@@ -458,6 +592,8 @@ def compute_frustration_score(
     from pathlib import Path
 
     if not os.path.exists(pdb_path):
+        if strict:
+            raise FileNotFoundError(pdb_path)
         return 0.0
 
     if scripts_dir is None:
@@ -466,11 +602,15 @@ def compute_frustration_score(
         scripts_dir = os.path.join(repo_root, "frustratometer2-master", "Scripts")
 
     if not os.path.exists(scripts_dir):
+        if strict:
+            raise FileNotFoundError(scripts_dir)
         print(f"Frustratometer scripts not found: {scripts_dir}")
         return 0.0
 
     run_pl = os.path.join(scripts_dir, "..", "RunFrustratometer.pl")
     if not os.path.exists(run_pl):
+        if strict:
+            raise FileNotFoundError(run_pl)
         print(f"RunFrustratometer.pl not found: {run_pl}")
         return 0.0
 
@@ -483,15 +623,27 @@ def compute_frustration_score(
         work_pdb = os.path.join(tmpdir, pdb_name)
         shutil.copy2(pdb_path, work_pdb)
 
-        # Run frustratometer
-        cmd = ["perl", run_pl, pdb_name, mode, str(electrostatics_k)]
-        result = subprocess.run(
-            cmd,
-            cwd=tmpdir,
-            capture_output=True,
-            text=True,
-            timeout=600,
-        )
+        # Run frustratometer (WSL on Windows: ELF lmp + POSIX shell pipeline)
+        if os.name == 'nt' and os.environ.get('INT_ISCORE_FRUSTRATOMETER_WSL', '1') != '0':
+            result = _run_frustratometer_wsl(
+                tmpdir, run_pl, pdb_name, mode, str(electrostatics_k), timeout=600
+            )
+        else:
+            cmd = ["perl", run_pl, pdb_name, mode, str(electrostatics_k)]
+            result = subprocess.run(
+                cmd,
+                cwd=tmpdir,
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+                timeout=600,
+            )
+        if result.returncode != 0:
+            if strict:
+                raise RuntimeError(f"Frustratometer exited {result.returncode}: {result.stderr[-1500:]}")
+            print(f"Frustratometer command failed (rc={result.returncode}): "
+                  f"{(result.stderr or '')[-500:]}")
 
         # Parse output: {pdb}.done/{pdb}_configurational
         output_file = os.path.join(
@@ -508,6 +660,8 @@ def compute_frustration_score(
                     output_file = alt
                     break
             else:
+                if strict:
+                    raise RuntimeError(f"Frustratometer output missing: {(result.stdout + result.stderr)[-2000:]}")
                 print(f"Frustratometer output not found for {pdb_name}")
                 return 0.0
 
@@ -515,7 +669,7 @@ def compute_frustration_score(
         # Format: #Res1 Res2 ChainRes1 ChainRes2 DensityRes1 DensityRes2
         #         AA1 AA2 NativeEnergy DecoyEnergy SDEnergy FrstIndex Welltype FrstState
         frustration_sum = 0.0
-        with open(output_file, "r") as fh:
+        with open(output_file, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 if line.startswith("#"):
                     continue
@@ -535,9 +689,9 @@ def compute_frustration_score(
                     if chain1 not in partner_chains and chain2 not in partner_chains:
                         continue
 
-                # FrstIndex is the 4th-from-last column
+                # RenumFiles.pl writes FrstIndex after SDEnergy.
                 try:
-                    frst_index = float(parts[-4])
+                    frst_index = float(parts[11])
                     frustration_sum += frst_index
                 except (ValueError, IndexError):
                     continue
@@ -545,9 +699,13 @@ def compute_frustration_score(
         return frustration_sum
 
     except subprocess.TimeoutExpired:
+        if strict:
+            raise
         print(f"Frustratometer timed out for {pdb_name}")
         return 0.0
     except Exception as e:
+        if strict:
+            raise
         print(f"Frustratometer error for {pdb_name}: {e}")
         return 0.0
     finally:

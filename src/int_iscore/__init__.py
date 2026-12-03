@@ -34,6 +34,25 @@ except ImportError as e:
     parse_config = None
 
 try:
+    from .core.orientation import (
+        bundle_score,
+        tm_median_score,
+        orientation_score,
+        compute_orientation,
+        compute_orientation_from_row,
+        process_csv as score_orientation_csv,
+    )
+    _orientation_available = True
+except ImportError as e:
+    _orientation_available = False
+    bundle_score = None
+    tm_median_score = None
+    orientation_score = None
+    compute_orientation = None
+    compute_orientation_from_row = None
+    score_orientation_csv = None
+
+try:
     from .utils.analysis import (
         load_csv_data,
         calculate_correlation_weights,
@@ -70,6 +89,13 @@ __all__ = [
     "create_int_score_pipeline",
     "DEFAULT_WEIGHTS",
     "DEFAULT_FEATURE_COLUMNS",
+    "bundle_score",
+    "tm_median_score",
+    "orientation_score",
+    "compute_orientation",
+    "compute_orientation_from_row",
+    "score_orientation_csv",
     "_core_available",
     "_utils_available",
+    "_orientation_available",
 ]

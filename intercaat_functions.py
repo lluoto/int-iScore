@@ -172,11 +172,9 @@ def parse(pdb_filename, include, dir):
 	return: (list of list of strings) PDB lines containing atoms and hetatms. 
 									  Exludes hydrogen and water atoms. Only includes atoms with highest occupancy
 	'''
-	if pdb_filename.startswith('/'):
+	if os.path.isabs(pdb_filename):
 		pdb_filename = os.path.basename(pdb_filename)
-	if not dir.endswith('/'):
-		dir = dir + '/'
-	file = dir + pdb_filename
+	file = os.path.join(dir, pdb_filename)
 	fh = open(file)
 	atomTemp = []
 	atom = []
