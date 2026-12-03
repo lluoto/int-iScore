@@ -3,8 +3,12 @@ import json
 import string
 import csv
 from mpi4py import MPI
-import tqdm
+from tqdm import tqdm
 import subprocess
+import shutil
+import sys
+import tempfile
+import traceback
 import math
 import time
 from modeller import *
@@ -393,36 +397,29 @@ def dp2_and_cpscore(file_name,chain_info):
             pairs[f'{pair[0]}:{pair[1]}']=1
         else:
             pairs[f'{pair[0]}:{pair[1]}']+=1
-    sort_index=1
-    svm_input=f'{file_name}.svm'
-    with open(svm_input,'w') as svm_file:
-        svm_file.write('0.0 ')
-        for pair in unique_residue_pairs:
-            probability=mat[aa.index(pair[0])][aa.index(pair[1])]
-            count_pair=pairs[f'{pair[0]}:{pair[1]}']
-            cpcount=float(count_pair)*probability/len(all_pairs)
-            current_pair=f'{sort_index}:{cpcount} '
-            svm_file.write(current_pair)
-            sort_index+=1
-        svm_file.write('\n')
-    svm_file.close()
-    preds=[]
-    svm_outputs=[]
-    cmds=[]
-    for i,svm_model in enumerate(os.listdir('svmlight/SVMmodels.CPscore')):
-        svm_output=f'{svm_input}.{i}'
-        cp_model=os.path.join('svmlight/SVMmodels.CPscore',svm_model)
-        cmd=f'svmlight/svm_classify {svm_input} {cp_model} {svm_output} > /dev/null &'
-        cmds.append(cmd)
-        svm_outputs.append(svm_output)
-    cmds.append('wait')
-    os.system("".join(cmds))
-    for svm_output in svm_outputs:
-        with open(svm_output) as f:
-            pred=f.read().rstrip().split()[0]
-            preds.append(float(pred))
-
-    os.system(f'rm {file_name}*.svm*')
+    svm_dir = SCRIPT_DIR / 'svmlight'
+    cp_models = sorted((svm_dir / 'SVMmodels.CPscore').glob('*.model'))
+    if not cp_models:
+        raise FileNotFoundError(f'No CPscore models in {svm_dir / "SVMmodels.CPscore"}')
+    preds = []
+    with tempfile.TemporaryDirectory(prefix='intiscore-svm-') as temporary:
+        svm_input = Path(temporary) / 'features.svm'
+        svm_output = Path(temporary) / 'prediction.txt'
+        with svm_input.open('w') as svm_file:
+            svm_file.write('0.0 ')
+            for index, pair in enumerate(unique_residue_pairs, 1):
+                probability = mat[aa.index(pair[0])][aa.index(pair[1])]
+                count_pair = pairs[f'{pair[0]}:{pair[1]}']
+                cpcount = float(count_pair) * probability / len(all_pairs)
+                svm_file.write(f'{index}:{cpcount} ')
+            svm_file.write('\n')
+        for cp_model in cp_models:
+            subprocess.run([str(svm_dir / 'svm_classify'), str(svm_input),
+                            str(cp_model), str(svm_output)],
+                           stdout=subprocess.DEVNULL, check=True)
+            with svm_output.open() as prediction:
+                preds.append(float(prediction.read().split()[0]))
+            svm_output.unlink()
     CPscore=np.mean(preds)
     return CPscore,interface_residues,len(unique_residue_pairs)
 @time_comsuming_printer
@@ -491,23 +488,34 @@ def calculate_average_plddt(json_file):
     average_plddt=np.mean(plddt_scores)
     return average_plddt
 @time_comsuming_printer
-def process_json_files(output_file,server_output):
+def process_json_files(output_file, scratch_dir):
     """Main processing function adapted for AI generated models"""
     for file_path in tqdm(file_list[start_index:end_index]):
         mark_summary=0
         print(f'{file_path} running')
         ranking_score,iptm,ptm,notification,mark_summary=extract_summary_and_estimate(file_path,mark_summary)
-        average_plddt = calculate_average_plddt(file_path.replace('summary_confidences','confidences'))
-        if server_output:
-            average_plddt = calculate_average_plddt(file_path.replace('summary_confidences','full_data'))
+        confidence_path = Path(file_path.replace('summary_confidences', 'confidences'))
+        if not confidence_path.is_file():
+            confidence_path = Path(file_path.replace('summary_confidences', 'full_data'))
+        average_plddt = calculate_average_plddt(confidence_path)
         split_path=file_path.split('/')
         cif_file=file_path.replace('summary_confidences','model')[:-5]+'.cif'
         reference_name=split_path[1].upper()
-        reference=f'{reference_name}_ignorechain.pdb'
-        if os.path.exists(reference)==False:
-            os.system(f'./clean_pdb.py {reference_name} ignorechain')
-        soap,model_chain,refe_chain,new_name,dope=convert_and_soap(cif_file,reference)
-        dockq=calculate_dockq(new_name,reference,model_chain,refe_chain)
+        reference = SCRIPT_DIR / f'{reference_name}_ignorechain.pdb'
+        if not reference.is_file():
+            reference = scratch_dir / reference.name
+            if not reference.is_file():
+                for suffix in ('.pdb', '.pdb.gz', '.pdb1.gz'):
+                    source = SCRIPT_DIR / f'{reference_name}{suffix}'
+                    if source.is_file():
+                        shutil.copyfile(source, scratch_dir / source.name)
+                        break
+                subprocess.run([sys.executable, str(SCRIPT_DIR / 'clean_pdb.py'),
+                                reference_name, 'ignorechain'], cwd=scratch_dir, check=True)
+                if not reference.is_file():
+                    raise FileNotFoundError(reference)
+        soap,model_chain,refe_chain,new_name,dope=convert_and_soap(cif_file,str(reference))
+        dockq=calculate_dockq(new_name,str(reference),model_chain,refe_chain)
         cp_score,interface_residues,pairs=dp2_and_cpscore(new_name,chain_info)
         structure = pdbfile_parser.get_structure(rank,new_name)
         model=structure[0]
@@ -564,9 +572,17 @@ files_per_process = len(file_list) // size
 
 start_index = rank * files_per_process
 end_index = start_index + files_per_process if rank != size - 1 else len(file_list)
-process_json_files(output_file)
+failed = False
+try:
+    with tempfile.TemporaryDirectory(prefix=f'intiscore-af3-rank{rank}-') as scratch:
+        process_json_files(output_file, Path(scratch))
+except Exception:
+    traceback.print_exc()
+    failed = True
 
-comm.Barrier()
+# Each rank leaves its temporary directory before reporting the run status.
+failed = comm.allreduce(failed, op=MPI.LOR)
 
 # Finalize MPI
 MPI.Finalize()
+sys.exit(int(failed))
